@@ -19,132 +19,77 @@
 | 权限 | **普通用户即可**，不需要 root、不需要 sudo |
 | 不支持 | Ubuntu 20.04（glibc 2.31）、Alpine（musl）、arm64、Windows / macOS |
 
-> 首次启动会把内置资源自解压到 `~/.cache/raccoon2api`（只解一次，之后复用；约 1–2 秒）。
+> **单文件形态的一个前提**：首次启动会把内置资源自解压到 `~/.cache/raccoon2api`（只解一次，之后复用）。
+> 所以**运行用户的家目录必须可写**；家目录只读（例如 systemd 里写了 `ProtectHome=read-only`）时，请加环境变量
+> `XDG_CACHE_HOME=/你的安装根/.cache`，否则起不来。
 
 ---
 
-## 二、快速开始（3 分钟教程）
+## 二、安装（新用户按这四步做）
+
+> 全程其实只有三件事：**把包放进版本目录 → 建 `current` 软链 → 在守护里填一条命令**。
+> 版本号、安装根、数据目录都**不用你算**：程序会从启动路径自己认。
+
+### 第 1 步 · 上传安装包
+
+把 `raccoon-ubuntu22.04-x86_64-v0.18.5.tar.gz` 上传到服务器任意目录（例如 `/root/`）。
+
+安装根（下面用 `/www/wwwroot/raccoon` 举例，换成你自己的）就是存放 `current/`、`releases/`、`data/` 的那一层。
+
+### 第 2 步 · 解压到版本目录 + 建软链（只改一行路径）
 
 ```bash
-# ① 建目录并解压（版本号按你下载的改）
-mkdir -p ~/raccoon/releases/v0.18.2
-curl -fL -o /tmp/rc.tar.gz \
-  https://github.com/J-Heibang/raccoon2api-releases/releases/download/v0.18.2/raccoon-ubuntu22.04-x86_64-v0.18.2.tar.gz
-tar -xzf /tmp/rc.tar.gz -C ~/raccoon/releases/v0.18.2
+cd "/www/wwwroot/raccoon"                                      # ← 只改这一行：换成你的安装根
+PKG="/root/raccoon-ubuntu22.04-x86_64-v0.18.5.tar.gz"          # ← 安装包在你上传的位置
 
-# ② 建软链 + 数据目录
-ln -sfn ~/raccoon/releases/v0.18.2 ~/raccoon/current
-mkdir -p ~/raccoon/data
+VER="$(printf '%s' "$PKG" | sed -n 's/.*-v\([0-9][0-9.]*\)\.tar\.gz$/\1/p')"
+echo "准备安装 v$VER"
 
-# ③ 启动（默认监听 0.0.0.0:9799，不需要 --host）
-cd ~/raccoon && ./current/raccoon_server
-
-# ④ 另开一个终端验证
-curl -s http://127.0.0.1:9799/health
+mkdir -p "releases/v$VER" data && \
+tar -xzf "$PKG" -C "releases/v$VER" && \
+ln -sfn "releases/v$VER" current && \
+readlink -f current && ls -l "current/"
 ```
 
-看到类似输出即成功：
+期望输出：
 
 ```
-raccoon2api 0.18.2
-  面板   http://0.0.0.0:9799/
-  API    http://0.0.0.0:9799/v1
-         （对外访问请用 http://<服务器IP>:9799/，需放行安全组/防火墙）
-  数据   /home/ubuntu/raccoon/data
-  上游   未接入（未添加账号）
-  部署   标准（current -> v0.18.2）
-  更新   可用：面板「检查更新」可自动升级
+/www/wwwroot/raccoon/releases/v0.18.5
+current/ 里两个文件：raccoon_server（148 字节）、raccoon_server.bin（约 8 MB）
 ```
 
-浏览器打开 `http://<服务器IP>:9799/` → 自动跳 `/login` → 默认面板密码 **`admin`**（登录后立刻在「设置」里改掉）。
+- `current` 是**唯一的软链**，守护命令永远指向它；升级只是把它指到新版本目录；
+- `data/` 与版本解耦，升级不动它；
+- 已有 `current` 指向旧版本也没关系，`ln -sfn` 会原子替换。
 
-> 访问不了先看两处：`ss -ltn | grep 9799` 是否是 `0.0.0.0:9799`；云安全组/防火墙是否放行 9799。
+### 第 3 步 · 配守护（二选一，**不要两个都开**）
 
----
+#### 3.1 宝塔「进程守护管理器」
 
-## 三、一键安装（推荐）
+软件商店 → 进程守护管理器 → 添加守护进程：
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/J-Heibang/raccoon2api-releases/main/install.sh | bash
-```
-
-自定义目录 / 端口 / 版本：
-
-```bash
-RACCOON_DIR="$HOME/raccoon" PORT=9799 INSTALL_VERSION=v0.18.2 bash install.sh
-```
-
-离线安装（包已在本地）：
-
-```bash
-RACCOON_PKG=./raccoon-ubuntu22.04-x86_64-v0.18.2.tar.gz bash install.sh
-```
-
-脚本做的事：检查系统与架构 → 从最新 Release 下载 → sha256 校验 → 解压到 `releases/v<版本>/` → 切 `current` 软链 → 建 `data/` → **用随机空闲端口冒烟启动验证**（不占用你的业务端口）。
-
----
-
-## 四、启动与参数
-
-### 4.1 默认参数
-
-| 参数 | 默认值 | 说明 |
+| 字段 | 填 | 说明 |
 |---|---|---|
-| `--host` | **`0.0.0.0`** | 监听地址。默认对外可访问；只给本机用可写 `127.0.0.1` |
-| `--port` | **`9799`** | 监听端口 |
-| `--data` | `./data`（相对当前目录） | 数据目录：账号、Key、日志、会话、设置都在这里 |
-| `--quiet` | 关 | 关闭逐请求访问日志（只保留启动横幅） |
-| `--version` | — | 只打印版本号后退出，不启动服务 |
+| 名称 | `raccoon2api` | 任意，建议与 systemd 单元名一致 |
+| 运行目录 | `/www/wwwroot/raccoon` | **安装根**，不是 `releases/v0.18.5` 里面 |
+| 启动用户 | 该目录属主（`www` 或 `root`） | 需要对安装根可写（切软链） |
+| 进程数量 | `1` | 多开没意义，还会抢端口 |
+| 启动优先级 | `999`（默认） | 不用改 |
+| **启动命令** | `/www/wwwroot/raccoon/current/raccoon_server --host 0.0.0.0 --port 9799` | **唯一必须写对的一项** |
+| 环境变量 | 不用填 | 数据自动落 `<安装根>/data`；家目录不可写时才加 `XDG_CACHE_HOME` |
 
-环境变量：
+**四条禁止**（都会导致「起来了又退」或「升级不生效」）：
 
-| 变量 | 作用 | 示例 |
-|---|---|---|
-| `RACCOON_DATA` | 数据目录（等价 `--data`，优先级：`--data` > 环境变量 > `./data`） | `RACCOON_DATA=/data/rc` |
-| `RACCOON_QUIET` | `1` = 关闭访问日志（等价 `--quiet`） | `RACCOON_QUIET=1` |
+| 写法 | 后果 |
+|---|---|
+| `nohup … &` / `setsid …` | 主进程立刻转后台退出，守护判「已停止」反复拉起 |
+| `releases/v0.18.5/raccoon_server …` | 升级切了软链，跑的还是旧版本，面板提示 `no-symlink` 并拦住更新 |
+| `./raccoon_server`（目录里只有 `current/` 时） | 文件不存在，直接退出；写绝对路径或 `./current/raccoon_server` |
+| 同时留着 systemd 的 `raccoon2api` | 两个守护抢 9799，后起的报 `Errno 98` |
 
-> 注意：`host` / `port` **没有**环境变量，用命令行参数或面板「设置」改。
+> 查询状态用 `supervisorctl status 'raccoon2api:*'`（宝塔的进程名带 `_00` 后缀，写裸名会报 `no such process`）。
 
-### 4.2 常见启动方式
-
-```bash
-# 全部默认（0.0.0.0:9799，数据在 ./data）
-cd ~/raccoon && ./current/raccoon_server
-
-# 换端口
-./current/raccoon_server --port 9800
-
-# 只允许本机访问（配 Nginx 反代时常用）
-./current/raccoon_server --host 127.0.0.1 --port 9799
-
-# 数据放在别处（推荐：数据与版本分离，升级不丢）
-./current/raccoon_server --data /www/data/raccoon
-# 或
-RACCOON_DATA=/www/data/raccoon ./current/raccoon_server
-
-# 安静模式（生产 + journald 收集日志时用）
-./current/raccoon_server --quiet
-
-# 只看版本
-./current/raccoon_server --version      # → raccoon2api 0.18.2
-```
-
-### 4.3 后台常驻
-
-**方式 A：nohup（临时）**
-
-```bash
-cd ~/raccoon
-setsid nohup ./current/raccoon_server --port 9799 > data/server.log 2>&1 &
-echo $! > data/server.pid
-
-# 停
-kill "$(cat data/server.pid)"
-# 看日志
-tail -f data/server.log
-```
-
-**方式 B：systemd（推荐，开机自启 + 崩溃自愈）**
+#### 3.2 systemd
 
 ```bash
 sudo tee /etc/systemd/system/raccoon2api.service >/dev/null <<'UNIT'
@@ -155,9 +100,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/ubuntu/raccoon
-ExecStart=/home/ubuntu/raccoon/current/raccoon_server --port 9799
-Environment=RACCOON_DATA=/home/ubuntu/raccoon/data
+WorkingDirectory=/www/wwwroot/raccoon
+ExecStart=/www/wwwroot/raccoon/current/raccoon_server --host 0.0.0.0 --port 9799
 Restart=always
 RestartSec=3
 LimitNOFILE=65535
@@ -168,48 +112,117 @@ UNIT
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now raccoon2api
-sudo systemctl status raccoon2api --no-pager
+systemctl status raccoon2api --no-pager
 ```
 
-> **路径必须写 `current/raccoon_server`**（不要写死 `releases/v0.18.2/…`），否则面板更新切软链不生效。
+- `ExecStart` 必须走 `current/raccoon_server`；
+- **`Restart=always` 不能省**：面板「安装并重启」在 systemd 下是「进程自己退出，等 systemd 拉起」，写成 `on-failure` 会停住。
 
-常用：`systemctl restart raccoon2api`、`journalctl -u raccoon2api -f`。
+### 第 4 步 · 验收（四条命令）
 
-**方式 C：宝塔「进程守护管理器」**
+```bash
+ps -eo pid,cmd | grep [r]accoon_server     # 会看到两条：启动器 + 子进程（onefile 正常，不是重复启动）
+curl -s http://127.0.0.1:9799/health       # {"ok":true,"version":"0.18.5",…}
+ss -ltn | grep 9799                        # 0.0.0.0:9799
 
-| 字段 | 填 |
+./current/raccoon_server --deploy-check    # 形态体检：0=标准布局，1=需要处理
+```
+
+`--deploy-check` 输出示例：
+
+```
+raccoon2api 0.18.5 · 部署形态体检
+  形态       standard（自动更新可用）
+  安装根     /www/wwwroot/raccoon
+  当前版本   /www/wwwroot/raccoon/releases/v0.18.5
+  运行程序   /www/wwwroot/raccoon/releases/v0.18.5/raccoon_server.bin
+  数据目录   /www/wwwroot/raccoon/data
+  守护方式   命令行（无守护）          ← 手动跑检查时没有守护父进程，属正常
+  启动命令   /www/wwwroot/raccoon/current/raccoon_server --host 0.0.0.0 --port 9799
+  结论       OK，面板自动更新可用
+```
+
+然后打开 `http://<服务器IP>:9799/` → 跳 `/login` → 默认面板密码 **`admin`**（登录后立刻在「设置」里改掉）。
+
+> 浏览器访问不了先查两处：`ss -ltn | grep 9799` 是否是 `0.0.0.0:9799`；云安全组/防火墙是否放行 9799。
+
+### 懒人版：一条命令（install.sh）
+
+不想手动做第 2 步，直接让脚本做完（解压 → 切软链 → 建 data → 随机端口冒烟 → 形态自检）：
+
+```bash
+# 在线（从最新 Release 装）
+curl -fsSL https://raw.githubusercontent.com/J-Heibang/raccoon2api-releases/main/install.sh | bash
+
+# 离线（包已在本地）
+RACCOON_PKG=/root/raccoon-ubuntu22.04-x86_64-v0.18.5.tar.gz bash install.sh
+
+# 自定义安装根 / 端口 / 版本
+RACCOON_DIR="$HOME/raccoon" PORT=9799 INSTALL_VERSION=v0.18.5 bash install.sh
+```
+
+脚本支持的变量：`RACCOON_DIR`、`PORT`、`INSTALL_VERSION`、`RACCOON_PKG`、`RACCOON_PKG_SHA256`（本地包校验）、`SKIP_START=1`、`SMOKE_PORT`。
+装完第 3 步仍然要你自己配守护（脚本会打印可直接粘贴的命令）。
+
+---
+
+## 三、启动与参数
+
+### 3.1 参数与环境变量
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--host` | **`0.0.0.0`** | 监听地址；只给本机用可写 `127.0.0.1` |
+| `--port` | **`9799`** | 监听端口 |
+| `--data` | `<安装根>/data` | 数据目录（一般不用写） |
+| `--quiet` | 关 | 关闭逐请求访问日志 |
+| `--version` | — | 打印版本号后退出 |
+| `--deploy-check` | — | 只做部署形态体检并打印结论 |
+
+| 环境变量 | 作用 |
 |---|---|
-| 运行目录 | `/www/wwwroot/raccoon` |
-| 启动用户 | 该目录属主（如 `www` 或 `root`） |
-| 启动命令 | `/www/wwwroot/raccoon/current/raccoon_server --port 9799` |
-| 进程数 | `1` |
+| `RACCOON_DATA` | 数据目录（优先级：`--data` > 环境变量 > 自动推导） |
+| `RACCOON_QUIET` | `1` = 关闭访问日志 |
+| `XDG_CACHE_HOME` | 单文件自解压缓存位置（家目录只读时必须设） |
 
-环境变量里加 `RACCOON_DATA=/www/wwwroot/raccoon/data`（或用默认 `./data`）。
+> `host` / `port` 没有环境变量，用命令行参数或面板「设置」改。
 
-> **systemd 和宝塔守护二选一**，两个同时开会抢 9799 端口。
+### 3.2 常见启动方式
 
-### 4.4 目录结构
+```bash
+cd /www/wwwroot/raccoon
+
+./current/raccoon_server                       # 全默认（0.0.0.0:9799，数据在 ./data）
+./current/raccoon_server --port 9800           # 换端口
+./current/raccoon_server --host 127.0.0.1      # 只允许本机（配 Nginx 反代时用）
+./current/raccoon_server --data /www/data/rc   # 数据放别处
+./current/raccoon_server --quiet               # 安静模式
+./current/raccoon_server --version             # → raccoon2api 0.18.5
+./current/raccoon_server --deploy-check        # 形态体检
+```
+
+### 3.3 目录结构
 
 ```
-~/raccoon/
-├─ current -> releases/v0.18.2/     # 当前版本（软链，升级只换它）
+/www/wwwroot/raccoon/
+├─ current -> releases/v0.18.5/      # 唯一软链，守护命令永远指它
 ├─ releases/
-│   ├─ v0.18.1/
-│   └─ v0.18.2/
-├─ data/                            # 账号、Key、日志、会话、设置
-└─ update/                          # 面板更新的下载缓存（运行时生成）
+│   ├─ v0.18.4/                      # 旧版本，留着回滚
+│   └─ v0.18.5/
+└─ data/                             # 账号、Key、日志、会话、设置（升级不参与）
+    └─ update/                       # 面板更新的下载缓存与状态（运行时生成）
 ```
 
-包内结构（`releases/v0.18.2/`）：
+包内结构（`releases/v0.18.5/`）：
 
 ```
 raccoon_server        148 字节   启动入口（包装脚本）
-raccoon_server.bin    约 8 MB    真正的程序（前端已内嵌）
+raccoon_server.bin    约 8 MB    真正的程序（前端 user/ 已内嵌）
 ```
 
 ---
 
-## 五、升级与回滚
+## 四、升级与回滚
 
 **方式一：面板自动更新（推荐）**
 
@@ -219,33 +232,50 @@ raccoon_server.bin    约 8 MB    真正的程序（前端已内嵌）
 
 ```bash
 bash install.sh                        # 装最新版
-# 或指定版本
-INSTALL_VERSION=v0.18.3 bash install.sh
+INSTALL_VERSION=v0.18.5 bash install.sh
 ```
 
-**方式三：手动替换（目录替换）**
+**方式三：手动替换（包名、版本号都自动识别）**
 
 ```bash
-mkdir -p ~/raccoon/releases/v0.18.3
-tar -xzf raccoon-...-v0.18.3.tar.gz -C ~/raccoon/releases/v0.18.3
-ln -sfn ~/raccoon/releases/v0.18.3 ~/raccoon/current
-sudo systemctl restart raccoon2api      # 或宝塔里点重启
+cd /www/wwwroot/raccoon                                          # ← 只改这一行
+
+PKG="$(ls -1t raccoon-ubuntu22.04-x86_64-v*.tar.gz | head -1)"   # 目录里最新的包
+VER="$(printf '%s' "$PKG" | sed -n 's/.*-v\([0-9][0-9.]*\)\.tar\.gz$/\1/p')"
+echo "升级到 v$VER"
+
+mkdir -p "releases/v$VER" && \
+tar -xzf "$PKG" -C "releases/v$VER" && \
+ln -sfn "releases/v$VER" current && \
+readlink -f current
 ```
 
-**回滚**
+然后守护里点「重启」（systemd：`sudo systemctl restart raccoon2api`）。
+
+**回滚（自动找比当前低一档的版本）**
 
 ```bash
-ln -sfn ~/raccoon/releases/v0.18.2 ~/raccoon/current
-sudo systemctl restart raccoon2api
+cd /www/wwwroot/raccoon
+ls -1d releases/v*                                              # 看清有哪些版本
+
+CUR="$(basename "$(readlink -f current)")"
+PREV="$(ls -1d releases/v* | sort -V | awk -v c="releases/$CUR" '$0==c{exit} {p=$0} END{if(p!="")print p}')"
+if [ -n "$PREV" ]; then
+  ln -sfn "$PREV" current && readlink -f current
+else
+  echo "当前 $CUR 已是最旧，没有可回滚的版本"
+fi
 ```
+
+想直接指定版本就单独跑 `ln -sfn releases/v0.18.4 current`。`data/` 全程不参与。
 
 更新机制细节见 [`07-更新机制.md`](./07-更新机制.md)。
 
 ---
 
-## 六、部署形态自检（防呆）
+## 五、部署形态自检（防呆）
 
-程序启动时会自检部署形态，并在面板顶部给提示；**提示只在有问题时出现，可收起，不影响面板其他操作**。
+启动横幅与面板会显示当前形态；`--deploy-check` 可随时复核。
 
 | 形态 | 含义 | 自动更新 |
 |---|---|---|
@@ -256,51 +286,39 @@ sudo systemctl restart raccoon2api
 | `data-in-release` | `data/` 在 `releases/` 里面 | ⛔ 阻止更新（换版本会丢数据） |
 | `dev` | 源码运行（`python raccoon_server.py`） | — 不提示；发布包部署才走自动更新 |
 
-### 提示是通用的（不猜你的部署方式）
-
-面板顶部会把**三种常见启动方式全都列出来**，你按自己实际的部署选一条照做即可：
-
-| 方式 | 提示里给出的操作 |
-|---|---|
-| **systemd 服务** | `sed` 改 `ExecStart` → `systemctl daemon-reload` → `systemctl restart` → `is-active` + `curl /health` 检查 |
-| **宝塔进程守护 / Supervisor** | 「软件商店 → 进程守护管理器 → 编辑本进程 → 改启动命令」+ 完整启动命令 + `ps` 确认命令 |
-| **命令行（无守护）** | `pkill -f raccoon_server; setsid nohup …` 常驻命令 |
-
-所有命令都带**复制按钮**，路径按你的实际部署自动生成；形态有问题时会先给修复命令，再给上面三种重启方式。
-
-**两种修法**：
-
-1. 面板顶部提示条 →「一键修正」：自动建 `releases/v<当前版本>/`、把正在运行的程序搬进去、切 `current` 软链（**不动数据、不重启**），完成后把给出的启动命令复制到守护配置里重启一次；
-2. 手动照提示里的命令执行（可直接复制）。
-
-> 硬前提：**守护进程的启动命令必须指向 `current/raccoon_server`**，写死 `releases/v0.18.2/raccoon_server` 会让切软链失效。
+形态异常时：面板顶部出提示条（可收起、命令可复制），提供「一键修正」——建 `releases/v<当前版本>/`、把正在运行的程序搬进去、切 `current` 软链（**不动数据、不重启**）。修正后仍需把守护里的启动命令改成 `current/raccoon_server` 并重启一次。
 
 ---
 
-## 七、常见问题
+## 六、常见问题
 
 | 现象 | 原因 / 处理 |
 |---|---|
-| `GLIBC_2.xx not found` | 系统太旧（如 Ubuntu 20.04），需换 22.04+ |
+| `GLIBC_2.xx not found` | 系统太旧（如 Ubuntu 20.04），换 22.04+ |
 | `OSError: [Errno 98] Address already in use` | 端口被占：`ss -ltnp \| grep 9799`，停掉旧进程或 `--port` 换端口 |
-| 外网访问不了 | ① 启动横幅是否 `0.0.0.0`（不是则加 `--host 0.0.0.0`）；② 云安全组；③ 本机防火墙 |
-| 关掉终端就停了 | 没用守护：见 4.3 的 nohup / systemd / 宝塔守护 |
+| 外网访问不了 | ① 启动横幅是否 `0.0.0.0`；② 云安全组；③ 本机防火墙 |
+| 守护里反复「已停止」 | 启动命令写错路径（没走 `current/raccoon_server`）、或加了 `nohup`/`&` |
+| `ps` 看到两个 `raccoon_server.bin` | **正常**：单文件形态是启动器 + 子进程 |
+| `supervisorctl status raccoon2api` 报 `no such process` | 用 `status 'raccoon2api:*'`（进程名带 `_00` 后缀） |
+| 启动即退，报缓存目录不可写 | 设 `XDG_CACHE_HOME=<安装根>/.cache`，或让运行用户家目录可写 |
+| 启动报 `No such file: user/index.html` | 自解压缓存没生成（见上一条），或包不完整，重新解压 |
 | 忘记面板密码 | 停服务后编辑 `data/settings.json` 的 `panel_password_hash` 清空，或删掉该字段恢复默认 `admin` |
-| 升级后版本没变 | 启动命令写死了 `releases/vX/…`；改成 `current/raccoon_server`（面板会提示） |
-| 解压后提示找不到 `user/index.html` | 解压不完整，重新解压到 `releases/v<版本>/` |
+| 升级后版本没变 | 启动命令写死了 `releases/vX/…`；改成 `current/raccoon_server`（`--deploy-check` 会提示） |
+| 首次启动没看到 API Key | 看启动日志（`journalctl -u raccoon2api` 或宝塔守护的 out.log），里面有一行 `新 Key …` |
 
 ---
 
-## 八、维护者入口
+## 七、维护者入口
 
 | 文档 / 脚本 | 用途 |
 |---|---|
-| [`构建说明.md`](./构建说明.md) | 构建机要求、一条命令构建、脚本内部流程、五个已知坑 |
+| [`构建说明.md`](./构建说明.md) | 构建机要求、一条命令构建、脚本内部流程、六个已知坑 |
 | [`build.sh`](./build.sh) | 一条命令产出 `v<版本>/`（包 + sha256 + manifest + notes） |
+| [`install.sh`](./install.sh) | 安装 / 升级脚本（在线、离线、自定义目录） |
 | [`发版检查清单.md`](./发版检查清单.md) | 发版前逐条打勾（代码 → 构建 → 自检 → 发布 → 验证 → 回滚） |
 | [`07-更新机制.md`](./07-更新机制.md) | 客户端更新/回滚的真实行为 |
 
-## 九、发布约定
+## 八、发布约定
 
 | 规则 | 说明 |
 |---|---|
