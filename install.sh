@@ -3,23 +3,18 @@
 #
 # 用法：
 #   curl -fsSL https://raw.githubusercontent.com/J-Heibang/raccoon2api-releases/main/install.sh | bash
-#   RACCOON_DIR=$HOME/raccoon PORT=9799 bash install.sh
-#   RACCOON_PKG=./raccoon-ubuntu22.04-x86_64-v0.18.5.tar.gz bash install.sh   # 离线安装
+#   RACCOON_DIR="$HOME/raccoon" PORT=9799 INSTALL_VERSION=v0.18.22 bash install.sh
+#   RACCOON_PKG=./raccoon-ubuntu22.04-x86_64-v0.18.22.tar.gz bash install.sh
 #
 # 环境变量：
-#   RACCOON_DIR      安装根目录        默认 $HOME/raccoon（会自动转成绝对路径）
-#   PORT             面板端口          默认 9799（只用于提示，安装不占这个端口）
-#   REPO             GitHub 仓库       默认 J-Heibang/raccoon2api-releases
-#   INSTALL_VERSION  指定版本(tag)     默认 latest
-#   RACCOON_PKG      本地安装包路径    设置后不联网下载
-#   RACCOON_PKG_SHA256  本地包的 sha256（可选，填了就校验）
-#   SKIP_START       设为 1 只安装不启动验证
-#   SMOKE_PORT       冒烟验证用的端口  默认随机空闲端口
-#
-# 装完的目录结构（升级只换 current 软链，data/ 不参与）：
-#   $RACCOON_DIR/current -> releases/v<版本>/
-#   $RACCOON_DIR/releases/v<版本>/{raccoon_server, raccoon_server.bin}
-#   $RACCOON_DIR/data/
+#   RACCOON_DIR         安装根目录，默认 $HOME/raccoon
+#   PORT                正式服务端口，默认 9799，供启动提示使用
+#   REPO                GitHub 仓库，默认 J-Heibang/raccoon2api-releases
+#   INSTALL_VERSION     GitHub Release tag，默认 latest
+#   RACCOON_PKG         本地安装包路径，设置后跳过在线下载
+#   RACCOON_PKG_SHA256  本地安装包的 SHA-256，可选
+#   SKIP_START          设为 1 时只安装，跳过启动和形态检查
+#   SMOKE_PORT          指定启动验证端口，默认自动选择
 
 set -euo pipefail
 
@@ -28,233 +23,337 @@ PORT="${PORT:-9799}"
 REPO="${REPO:-J-Heibang/raccoon2api-releases}"
 INSTALL_VERSION="${INSTALL_VERSION:-latest}"
 SKIP_START="${SKIP_START:-0}"
+VERSION_PATTERN='v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?'
+PACKAGE_EXTENSION='(tar\.gz|tgz|tar\.zst|tzst)'
 
 say()  { printf '  %s\n' "$*"; }
 ok()   { printf '  [OK] %s\n' "$*"; }
-warn() { printf '  [!!] %s\n' "$*"; }
+warn() { printf '  [!!] %s\n' "$*" >&2; }
 die()  { printf '\n  错误：%s\n\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "缺少命令：$1"; }
 
-echo
-echo "小浣熊 2API 安装脚本"
-echo "--------------------------------------------"
-
-# ---------- 1. 环境检查 ----------
-[ "$(uname -s)" = "Linux" ] || die "仅支持 Linux（当前：$(uname -s)）"
-case "$(uname -m)" in
-  x86_64|amd64) ARCH="x86_64" ;;
-  *) die "暂不支持该架构：$(uname -m)（当前仅 x86_64）" ;;
-esac
-
-need tar
-need curl
-
-if [ -r /etc/os-release ]; then
-  # shellcheck disable=SC1091
-  . /etc/os-release
-  say "系统：${PRETTY_NAME:-unknown}"
-fi
-say "架构：$ARCH"
-
-# 安装根统一转绝对路径：脚本后面会 cd 进去，相对路径会算错
-mkdir -p "$RACCOON_DIR"
-RACCOON_DIR="$(cd "$RACCOON_DIR" && pwd -P)"
-say "安装根：$RACCOON_DIR"
-
-# 单文件形态首次启动要解压到 ~/.cache（或 XDG_CACHE_HOME），不可写会直接起不来
-CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}"
-if mkdir -p "$CACHE_DIR" 2>/dev/null && [ -w "$CACHE_DIR" ]; then
-  ok "缓存目录可写：$CACHE_DIR（单文件首次启动在这里自解压）"
-else
-  warn "缓存目录不可写：$CACHE_DIR —— 单文件版会起不来"
-  warn "解决：export XDG_CACHE_HOME=$RACCOON_DIR/.cache 后重跑，或在守护里加这个环境变量"
-fi
-
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/raccoon-install.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
-
-# 从 GitHub Release JSON 里取 tag / tar.gz 地址 / sha256
-# 取一个空闲端口（启动验证用，绝不占用用户的目标端口）
-free_port() {
-  if [ -n "${SMOKE_PORT:-}" ]; then
-    printf '%s' "$SMOKE_PORT"
-    return 0
-  fi
-  if command -v python3 >/dev/null 2>&1; then
-    python3 - <<'PY' 2>/dev/null && return 0
-import socket
-sock = socket.socket()
-sock.bind(("127.0.0.1", 0))
-print(sock.getsockname()[1])
-sock.close()
-PY
-  fi
-  local candidate
-  for candidate in $(seq 31800 31999); do
-    if ! (exec 3<>"/dev/tcp/127.0.0.1/$candidate") 2>/dev/null; then
-      printf '%s' "$candidate"
-      return 0
-    fi
-  done
-  printf '%s' "31999"
+valid_port() {
+  [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( "$1" <= 65535 ))
 }
 
 port_busy() {
   local port="$1"
   if command -v ss >/dev/null 2>&1; then
-    ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$port\$"
-  elif command -v netstat >/dev/null 2>&1; then
-    netstat -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$port\$"
+    [[ -n "$(ss -H -ltn "sport = :$port" 2>/dev/null)" ]]
   else
     (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null
   fi
+}
+
+free_port() {
+  local candidate attempt
+  if command -v python3 >/dev/null 2>&1; then
+    candidate="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')" || return 1
+    if [[ "$candidate" != "$PORT" ]] && ! port_busy "$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  fi
+  for ((attempt = 0; attempt < 40; attempt++)); do
+    candidate=$((20000 + RANDOM))
+    if [[ "$candidate" != "$PORT" ]] && ! port_busy "$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
 }
 
 parse_release() {
   local json="$1"
   if command -v python3 >/dev/null 2>&1; then
     python3 - "$json" <<'PY'
-import json, sys
-data = json.load(open(sys.argv[1], encoding="utf-8"))
-tag = (data.get("tag_name") or "").strip()
-asset = next((a for a in data.get("assets") or []
-              if str(a.get("name", "")).lower().endswith((".tar.gz", ".tar.zst", ".tgz"))), None)
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as release_file:
+    release = json.load(release_file)
+tag = release["tag_name"]
+prefix = f"raccoon-ubuntu22.04-x86_64-{tag}"
+assets = {asset["name"]: asset for asset in release["assets"]}
+asset = next((assets[prefix + ext] for ext in (".tar.gz", ".tgz", ".tar.zst", ".tzst")
+              if prefix + ext in assets), {})
 print(tag)
-print(asset.get("browser_download_url") if asset else "")
-digest = (asset or {}).get("digest") or ""
-print(digest.split(":", 1)[-1] if digest else "")
+print(asset.get("name") or "")
+print(asset.get("browser_download_url") or "")
+print(asset.get("digest") or "")
 PY
   else
-    # 无 python3 时的最小解析：按 asset 对象逐个匹配
-    sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$json" | head -1
-    tr -d '\n' < "$json" \
-      | grep -o '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*"' \
-      | sed -n 's/.*"\(https[^"]*\.\(tar\.gz\|tar\.zst\|tgz\)\)"/\1/p' | head -1
-    tr -d '\n' < "$json" \
-      | grep -o '"digest"[[:space:]]*:[[:space:]]*"sha256:[0-9a-f]*"' \
-      | sed -n 's/.*sha256:\([0-9a-f]*\)"/\1/p' | head -1
+    jq -r '
+      .tag_name as $tag
+      | ("raccoon-ubuntu22.04-x86_64-" + $tag) as $prefix
+      | (.assets | INDEX(.name)) as $assets
+      | ([ ".tar.gz", ".tgz", ".tar.zst", ".tzst" ]
+          | map($assets[$prefix + .]) | map(select(. != null)) | first // {}) as $asset
+      | $tag, ($asset.name // ""), ($asset.browser_download_url // ""), ($asset.digest // "")
+    ' "$json"
   fi
 }
 
-# ---------- 2. 准备安装包 ----------
-PKG=""
-VERSION=""
-EXPECT_SHA=""
+download_release() {
+  local url="$1" destination="$2" attempt
+  local progress=(--silent --show-error)
+  local protocol=()
+  if [[ -t 2 ]]; then
+    progress=(--progress-bar --show-error)
+  fi
+  for attempt in 1 2 3; do
+    if (( attempt == 2 )); then
+      protocol=(--http1.1)
+    else
+      protocol=()
+    fi
+    if curl --fail --location "${protocol[@]}" "${progress[@]}" --connect-timeout 10 \
+        --speed-limit 1024 --speed-time 45 --max-time 1800 --continue-at - \
+        "$url" -o "$destination"; then
+      return 0
+    fi
+    if (( attempt < 3 )); then
+      warn "下载中断，将尝试继续下载（第 $((attempt + 1))/3 次）"
+      sleep 2
+    fi
+  done
+  return 1
+}
 
-if [ -n "${RACCOON_PKG:-}" ]; then
-  [ -f "$RACCOON_PKG" ] || die "指定的安装包不存在：$RACCOON_PKG"
-  PKG="$TMP/$(basename "$RACCOON_PKG")"
-  cp -f "$RACCOON_PKG" "$PKG"
-  VER_NUM="$(basename "$RACCOON_PKG" | grep -o 'v[0-9][0-9.]*[0-9]' | head -1)"
-  VERSION="${VER_NUM:-offline-$(date +%Y%m%d%H%M)}"
+stop_smoke() {
+  if [[ -n "$SMOKE_PID" ]]; then
+    kill -TERM -- "-$SMOKE_PID" 2>/dev/null || true
+    wait "$SMOKE_PID" 2>/dev/null || true
+    SMOKE_PID=
+  fi
+}
+
+cleanup() {
+  stop_smoke
+  [[ -z "$LINK_STAGE" ]] || rm -rf -- "$LINK_STAGE"
+  [[ -z "$STAGE" ]] || rm -rf -- "$STAGE"
+  rm -rf -- "$TMP"
+}
+
+printf '\n小浣熊 2API 安装脚本\n--------------------------------------------\n'
+[[ "$(uname -s)" = Linux ]] || die "仅支持 Linux"
+case "$(uname -m)" in
+  x86_64|amd64) say "架构：x86_64" ;;
+  *) die "暂不支持该架构：$(uname -m)（当前仅 x86_64）" ;;
+esac
+if [[ -r /etc/os-release ]]; then
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  say "系统：${PRETTY_NAME:-unknown}"
+fi
+
+need tar
+need flock
+valid_port "$PORT" || die "PORT 必须是 1 到 65535 之间的十进制端口号"
+[[ "$SKIP_START" = 0 || "$SKIP_START" = 1 ]] || die "SKIP_START 只接受 0 或 1"
+if [[ "$SKIP_START" = 0 ]]; then
+  need curl
+  need setsid
+  if [[ -n "${SMOKE_PORT:-}" ]]; then
+    valid_port "$SMOKE_PORT" || die "SMOKE_PORT 必须是 1 到 65535 之间的十进制端口号"
+    [[ "$SMOKE_PORT" != "$PORT" ]] || die "SMOKE_PORT 必须与正式服务端口 PORT 不同"
+  fi
+fi
+
+mkdir -p -- "$RACCOON_DIR"
+RACCOON_DIR="$(cd -- "$RACCOON_DIR" && pwd -P)"
+RELEASES="$RACCOON_DIR/releases"
+CURRENT="$RACCOON_DIR/current"
+DATA="$RACCOON_DIR/data"
+say "安装根：$RACCOON_DIR"
+
+exec 9<"$RACCOON_DIR"
+flock -n 9 || die "同一安装目录已有安装脚本在运行，请稍后重试"
+if [[ -e "$CURRENT" && ! -L "$CURRENT" ]]; then
+  die "current 已存在且不是软链：$CURRENT"
+fi
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/raccoon-install.XXXXXX")"
+TMP="$(cd -- "$TMP" && pwd -P)"
+STAGE=
+LINK_STAGE=
+SMOKE_PID=
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# 准备本地包或从 GitHub 下载指定平台的附件。
+EXPECT_SHA=
+if [[ -n "${RACCOON_PKG:-}" ]]; then
+  [[ -f "$RACCOON_PKG" ]] || die "指定的安装包不存在：$RACCOON_PKG"
+  PKG_NAME="$(basename -- "$RACCOON_PKG")"
+  PKG="$TMP/$PKG_NAME"
+  cp -- "$RACCOON_PKG" "$PKG"
+  VERSION=
+  if [[ "$PKG_NAME" =~ (^|[-_])($VERSION_PATTERN)\.$PACKAGE_EXTENSION$ ]]; then
+    VERSION="${BASH_REMATCH[2]}"
+  fi
   EXPECT_SHA="${RACCOON_PKG_SHA256:-}"
-  say "本地安装包：$(basename "$RACCOON_PKG")"
+  say "本地安装包：$PKG_NAME"
 else
-  if [ "$INSTALL_VERSION" = "latest" ]; then
+  need curl
+  if ! command -v python3 >/dev/null 2>&1 && ! command -v jq >/dev/null 2>&1; then
+    die "在线安装需要 python3 或 jq 解析 Release 信息。也可用 RACCOON_PKG 安装本地包"
+  fi
+  if [[ "$INSTALL_VERSION" = latest ]]; then
     RELEASE_URL="https://api.github.com/repos/$REPO/releases/latest"
   else
+    [[ "$INSTALL_VERSION" =~ ^$VERSION_PATTERN$ ]] || die "无效的版本标签：$INSTALL_VERSION"
     RELEASE_URL="https://api.github.com/repos/$REPO/releases/tags/$INSTALL_VERSION"
   fi
   say "查询发布信息：$REPO（$INSTALL_VERSION）"
   JSON="$TMP/release.json"
-  curl -fsSL --max-time 30 -H 'Accept: application/vnd.github+json' \
-       "$RELEASE_URL" -o "$JSON" || die "获取发布信息失败（网络或仓库不可达）"
-
-  { read -r VERSION; read -r ASSET_URL; read -r EXPECT_SHA; } < <(parse_release "$JSON")
-  [ -n "${VERSION:-}" ] || die "无法解析版本号"
-  [ -n "${ASSET_URL:-}" ] || die "该 Release 里没有 .tar.gz 安装包"
-
-  PKG="$TMP/$(basename "$ASSET_URL")"
-  say "版本：$VERSION"
-  say "下载：$(basename "$ASSET_URL")"
-  curl -fL --max-time 600 "$ASSET_URL" -o "$PKG" || die "下载失败"
+  curl -fsSL --connect-timeout 10 --max-time 30 -H 'Accept: application/vnd.github+json' \
+       "$RELEASE_URL" -o "$JSON" || die "无法获取 Release 信息，请检查网络、仓库及版本标签"
+  RELEASE="$(parse_release "$JSON")" || die "无法解析 Release 信息"
+  mapfile -t METADATA <<< "$RELEASE"
+  VERSION="${METADATA[0]:-}"
+  PKG_NAME="${METADATA[1]:-}"
+  ASSET_URL="${METADATA[2]:-}"
+  DIGEST="${METADATA[3]:-}"
+  [[ "$VERSION" =~ ^$VERSION_PATTERN$ ]] || die "Release 版本标签格式无效"
+  [[ -n "$PKG_NAME" && "$ASSET_URL" = https://* ]] \
+    || die "Release $VERSION 缺少 Ubuntu 22.04 x86_64 安装包"
+  if [[ -n "$DIGEST" ]]; then
+    [[ "$DIGEST" = sha256:* ]] || die "Release 安装包的校验格式无效"
+    EXPECT_SHA="${DIGEST#sha256:}"
+    [[ -n "$EXPECT_SHA" ]] || die "Release 安装包的 SHA-256 为空"
+  fi
+  PKG="$TMP/$PKG_NAME"
+  say "下载：$PKG_NAME"
+  download_release "$ASSET_URL" "$PKG" || die "下载失败，可改用 RACCOON_PKG 安装本地包"
 fi
 
-if [ -n "${EXPECT_SHA:-}" ]; then
-  ACTUAL_SHA="$(sha256sum "$PKG" | awk '{print $1}')"
-  [ "$ACTUAL_SHA" = "$EXPECT_SHA" ] \
-    && ok "sha256 校验通过" \
-    || die "sha256 校验失败（期望 $EXPECT_SHA，实际 $ACTUAL_SHA）"
+if [[ -n "$EXPECT_SHA" || -z "$VERSION" ]]; then
+  need sha256sum
+  ACTUAL_SHA="$(sha256sum < "$PKG")"
+  ACTUAL_SHA="${ACTUAL_SHA%% *}"
+fi
+if [[ -n "$EXPECT_SHA" ]]; then
+  [[ "$EXPECT_SHA" =~ ^[0-9A-Fa-f]{64}$ ]] || die "SHA-256 必须是 64 位十六进制字符"
+  [[ "$ACTUAL_SHA" = "${EXPECT_SHA,,}" ]] || die "安装包 SHA-256 校验失败"
+  ok "SHA-256 校验通过"
 else
-  warn "未提供 sha256，跳过校验（Release 资产带 digest 时会自动校验）"
+  warn "未提供 SHA-256 校验值"
 fi
+VERSION="${VERSION:-offline-${ACTUAL_SHA:0:12}}"
+VERSION_DIR="$RELEASES/$VERSION"
 
-VERSION_DIR="$RACCOON_DIR/releases/$VERSION"
-
-# ---------- 3. 解压 ----------
-mkdir -p "$RACCOON_DIR/releases" "$RACCOON_DIR/data"
-
-if [ -d "$VERSION_DIR" ]; then
-  warn "版本目录已存在，覆盖：$VERSION_DIR"
-  rm -rf "$VERSION_DIR"
-fi
-mkdir -p "$VERSION_DIR"
-
-case "$PKG" in
-  *.tar.zst|*.tzst) need zstd; TAR_FLAGS="--zstd" ;;
-  *)                TAR_FLAGS="-z" ;;
+# 在 releases 同一文件系统内解压，验证完才发布版本目录和软链。
+mkdir -p -- "$RELEASES"
+STAGE="$(mktemp -d "$RELEASES/.install.XXXXXX")"
+CANDIDATE="$STAGE/package"
+mkdir -- "$CANDIDATE"
+case "$PKG_NAME" in
+  *.tar.zst|*.tzst) need zstd; TAR_FLAG=--zstd ;;
+  *.tar.gz|*.tgz) TAR_FLAG=-z ;;
+  *) die "安装包须为 .tar.gz、.tgz、.tar.zst 或 .tzst" ;;
 esac
-tar -xf "$PKG" -C "$VERSION_DIR" $TAR_FLAGS || die "解压失败（包可能损坏）"
-chmod +x "$VERSION_DIR/raccoon_server" "$VERSION_DIR/raccoon_server.bin" 2>/dev/null || true
-[ -x "$VERSION_DIR/raccoon_server" ] || die "解压后找不到入口 raccoon_server（包不完整）"
-# 单文件形态：入口是 148 字节包装脚本，真正程序是同目录的 raccoon_server.bin
-if [ ! -f "$VERSION_DIR/raccoon_server.bin" ]; then
-  warn "包里没有 raccoon_server.bin —— 若是旧的多文件形态，请确认 user/ 等依赖也解压出来了"
+tar "$TAR_FLAG" -xf "$PKG" -C "$CANDIDATE" --no-same-owner --no-same-permissions \
+  || die "解压失败，请检查安装包是否完整"
+[[ -f "$CANDIDATE/raccoon_server" && ! -L "$CANDIDATE/raccoon_server" ]] \
+  || die "解压后找不到入口 raccoon_server"
+chmod +x -- "$CANDIDATE/raccoon_server"
+if [[ -f "$CANDIDATE/raccoon_server.bin" && ! -L "$CANDIDATE/raccoon_server.bin" ]]; then
+  chmod +x -- "$CANDIDATE/raccoon_server.bin"
+elif [[ ! -d "$CANDIDATE/user" ]]; then
+  die "包里缺少 raccoon_server.bin，且无目录版所需的 user/"
 fi
-ok "已解压到 $VERSION_DIR"
 
-# ---------- 4. 切换软链（原子） ----------
-ln -sfn "$VERSION_DIR" "$RACCOON_DIR/current.tmp"
-mv -Tf "$RACCOON_DIR/current.tmp" "$RACCOON_DIR/current"
-ok "current -> releases/$VERSION"
+if [[ -e "$VERSION_DIR" || -L "$VERSION_DIR" ]]; then
+  need diff
+  if [[ ! -d "$VERSION_DIR" || -L "$VERSION_DIR" || ! -x "$VERSION_DIR/raccoon_server" ]] \
+    || [[ -f "$CANDIDATE/raccoon_server.bin" && ! -x "$VERSION_DIR/raccoon_server.bin" ]] \
+    || ! diff -qr --no-dereference -- "$VERSION_DIR" "$CANDIDATE" >/dev/null; then
+    die "已存在同名版本，内容不同或入口不可执行：$VERSION_DIR。请使用新版本标签，或备份旧目录后重试"
+  fi
+  CANDIDATE="$VERSION_DIR"
+  ok "安装包与现有版本一致，复用 $VERSION_DIR"
+fi
 
-# ---------- 5. 启动验证 ----------
-if [ "$SKIP_START" = "1" ]; then
-  warn "按 SKIP_START=1 跳过启动验证"
+if [[ "$SKIP_START" = 1 ]]; then
+  warn "SKIP_START=1，跳过启动验证和部署形态自检"
 else
-  # 用临时空闲端口验证，避免与已在运行的服务/目标端口冲突
-  SMOKE="$(free_port)"
-  say "启动验证（127.0.0.1:$SMOKE，临时端口，不影响 $PORT）"
-  cd "$RACCOON_DIR"
-  LOG="$RACCOON_DIR/data/install-smoke.log"
-  RACCOON_DATA="$RACCOON_DIR/data" "$RACCOON_DIR/current/raccoon_server" \
-      --host 127.0.0.1 --port "$SMOKE" >"$LOG" 2>&1 &
+  if [[ -n "${SMOKE_PORT:-}" ]]; then
+    SMOKE="$SMOKE_PORT"
+  else
+    SMOKE="$(free_port)" || die "未找到空闲的验证端口，可用 SMOKE_PORT 手动指定"
+  fi
+  if port_busy "$SMOKE"; then
+    die "启动验证端口 $SMOKE 已被占用"
+  fi
+  say "启动验证（127.0.0.1:$SMOKE，使用临时数据和缓存）"
+  SMOKE_DATA="$TMP/data"
+  SMOKE_CACHE="$TMP/cache"
+  LOG="$TMP/smoke.log"
+  mkdir -- "$SMOKE_DATA" "$SMOKE_CACHE"
+  printf '{"update_auto_check":false}\n' > "$SMOKE_DATA/settings.json"
+  set +m
+  (
+    cd -- "$TMP"
+    export RACCOON_DATA="$SMOKE_DATA" XDG_CACHE_HOME="$SMOKE_CACHE"
+    exec setsid "$CANDIDATE/raccoon_server" --host 127.0.0.1 --port "$SMOKE" 9<&-
+  ) >"$LOG" 2>&1 &
   SMOKE_PID=$!
-  HEALTH=""
-  for _ in $(seq 1 20); do
+  HEALTHY=0
+  for ((attempt = 0; attempt < 30; attempt++)); do
     sleep 1
     kill -0 "$SMOKE_PID" 2>/dev/null || break
-    HEALTH="$(curl -fsS -m 3 "http://127.0.0.1:$SMOKE/health" 2>/dev/null || true)"
-    [ -n "$HEALTH" ] && break
+    if HEALTH="$(curl --noproxy '*' -fsS -m 2 "http://127.0.0.1:$SMOKE/health" 2>/dev/null)" \
+      && [[ "$HEALTH" =~ \"ok\"[[:space:]]*:[[:space:]]*true[[:space:]]*[,}] ]] \
+      && [[ "$(curl --noproxy '*' -fsS -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$SMOKE/login" 2>/dev/null)" = 200 ]] \
+      && kill -0 "$SMOKE_PID" 2>/dev/null; then
+      HEALTHY=1
+      break
+    fi
   done
-  kill "$SMOKE_PID" 2>/dev/null || true
-  wait "$SMOKE_PID" 2>/dev/null || true
+  stop_smoke
+  if [[ "$HEALTHY" != 1 ]]; then
+    sed '/新 Key/d' "$LOG" | tail -n 15 >&2
+    die "启动验证失败，current 未切换"
+  fi
+  ok "启动验证通过（/health 正常，/login 返回 200）"
+fi
 
-  if printf '%s' "$HEALTH" | grep -q '"ok":true'; then
-    ok "启动验证通过（$(printf '%s' "$HEALTH" | cut -c1-90)…）"
+mkdir -p -- "$DATA"
+if [[ "$(realpath -- "$DATA")/" = "$(realpath -- "$RELEASES")/"* ]]; then
+  die "data/ 位于 releases/ 内，请先将数据迁到版本目录之外"
+fi
+LINK_STAGE="$(mktemp -d "$RACCOON_DIR/.install-link.XXXXXX")"
+ln -s -- "releases/$VERSION" "$LINK_STAGE/current"
+if [[ "$CANDIDATE" != "$VERSION_DIR" ]]; then
+  mv -T -- "$CANDIDATE" "$VERSION_DIR"
+fi
+mv -Tf -- "$LINK_STAGE/current" "$CURRENT"
+ok "current -> releases/$VERSION"
+
+if [[ "$SKIP_START" = 0 ]]; then
+  if (cd -- "$RACCOON_DIR" && RACCOON_DATA="$SMOKE_DATA" XDG_CACHE_HOME="$SMOKE_CACHE" \
+      "$CURRENT/raccoon_server" --deploy-check) >"$TMP/deploy-check.log" 2>&1; then
+    ok "部署形态自检通过"
   else
-    warn "启动验证未通过（端口 $SMOKE）"
-    tail -n 15 "$LOG" 2>/dev/null || true
-    die "安装未完成：版本已就位；可手动启动排查：cd $RACCOON_DIR && ./current/raccoon_server --port $PORT"
+    warn "部署形态自检未通过，旧版也可能不支持 --deploy-check："
+    sed 's/^/    /' "$TMP/deploy-check.log" >&2
   fi
 fi
 
-# 目标端口占用提示（只提示，不阻断安装）
 if port_busy "$PORT"; then
-  warn "端口 $PORT 已被占用，直接启动会失败；可先停掉占用进程或改用 --port 其它端口"
-  if command -v ss >/dev/null 2>&1; then
-    ss -ltnp 2>/dev/null | grep -E "[:.]$PORT\$" | head -3 || true
-  fi
+  warn "正式服务端口 $PORT 已被占用。若是现有服务，请通过守护重启完成升级"
 fi
 
-# ---------- 6. 部署形态自检（v0.18.4+ 才有 --deploy-check，老版本忽略） ----------
-echo
-say "部署形态自检："
-cd "$RACCOON_DIR"
-RACCOON_DATA="$RACCOON_DIR/data" "$RACCOON_DIR/current/raccoon_server" --deploy-check 2>&1 \
-  | sed 's/^/    /' || warn "该版本不支持 --deploy-check（跳过，不影响安装）"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}"
+if [[ -e "$CACHE_DIR" && ( ! -d "$CACHE_DIR" || ! -w "$CACHE_DIR" ) ]]; then
+  warn "运行缓存目录不可写：$CACHE_DIR。启动时请设置一个可写的 XDG_CACHE_HOME"
+fi
 
-# ---------- 7. 完成 ----------
+printf -v START_COMMAND '%q --host 0.0.0.0 --port %s' "$CURRENT/raccoon_server" "$PORT"
+printf -v START_DIR '%q' "$RACCOON_DIR"
 cat <<EOF
 
 --------------------------------------------
@@ -262,17 +361,16 @@ cat <<EOF
 
   版本：$VERSION
   安装根：$RACCOON_DIR
-  数据目录：$RACCOON_DIR/data
-  面板：http://<服务器IP>:$PORT/   默认密码 admin（登录后请立即修改）
+  数据目录：$DATA
+  启动后访问：http://<服务器IP>:$PORT/
+  首次登录默认密码： admin（登录后请修改）
 
-启动命令（守护里就填这一条，路径必须走 current）：
-  $RACCOON_DIR/current/raccoon_server --host 0.0.0.0 --port $PORT
+启动命令（守护进程的工作目录设为安装根）：
+  $START_COMMAND
 
-  systemd：把上面这条写进 ExecStart（Restart=always），daemon-reload 后重启
-  宝塔：  软件商店 → 进程守护管理器 → 启动命令填上面这条，运行目录填 $RACCOON_DIR，进程数 1
-  手工：  cd $RACCOON_DIR && setsid nohup $RACCOON_DIR/current/raccoon_server --host 0.0.0.0 --port $PORT > data/server.log 2>&1 &
+终端前台启动：
+  cd $START_DIR && $START_COMMAND
 
-升级：重跑本脚本即可（只换 current 软链，data/ 不动；旧版本留在 releases/ 可回滚）
-  ln -sfn "$RACCOON_DIR/releases/旧版本" "$RACCOON_DIR/current"   # 回滚
+升级后请重启现有守护进程，新进程会从 current 加载已安装版本。
 
 EOF
