@@ -10,13 +10,13 @@
 
 | 项 | 要求 |
 |---|---|
-| 系统 | **Ubuntu 22.04 / 24.04**（x86_64）；Debian 12+ 亦可 |
+| 系统 | **Ubuntu 22 / 24 / 26** （x86_64）；Debian 12+ 亦可 |
 | 架构 | x86_64（arm64 需单独构建） |
 | 内存 | ≥ 1 GB（推荐 2 GB） |
 | 磁盘 | ≥ 500 MB（含数据目录） |
 | 依赖 | 发布包内置 Python 运行时和其他依赖，运行程序无需安装 Python。在线安装脚本使用 `curl` 以及 `python3` 或 `jq` |
 | 端口 | 默认 **9799** |
-| 权限 | **普通用户即可**，不需要 root、不需要 sudo |
+| 权限 | 解压和手动启动可用普通用户。一键启动需要 systemd，可使用有免密 sudo 权限的账号，或可常驻的用户级 systemd |
 | 不支持 | Ubuntu 20.04（glibc 2.31）、Alpine（musl）、arm64、Windows / macOS |
 
 > **单文件形态的一个前提**：首次启动会把内置资源自解压到 `~/.cache/raccoon2api`（只解一次，之后复用）。
@@ -42,19 +42,19 @@ RACCOON_PKG=./raccoon-ubuntu22.04-x86_64-v0.18.22.tar.gz bash install.sh
 RACCOON_DIR="$HOME/raccoon" PORT=9799 INSTALL_VERSION=v0.18.22 bash install.sh
 ```
 
-脚本会解压安装包，用临时数据、临时缓存和本机端口验证 `/health` 与 `/login`，通过后再切换 `current` 并检查部署形态。安装和升级保留现有 `data/`，同版本重跑会复用内容一致的版本目录。
+脚本会检查运行环境，默认查询 GitHub 最新正式 Release。安装包先在本机临时端口通过启动验证，再切换 `current` 并通过 systemd 启动正式面板。看到「正式面板已启动」后，可访问 `http://<服务器IP>:9799/`。退出 SSH 或重启服务器后，systemd 会继续管理服务。首次登录时请修改默认密码 `admin`。
 
-装好后按脚本输出的命令前台启动，或跳到第 3 步配置守护。已有守护进程的升级在重启服务后生效。第 3、4 步以 `/www/wwwroot/raccoon` 为例，请换成脚本打印的安装根。
+重跑安装脚本会更新并重启它管理的服务，保留现有 `data/`。如果已有其他守护进程占用目标端口，可用 `SKIP_START=1` 更新文件，再由原守护重启服务。下方第 1 至 4 步适用于手动安装。
 
 | 变量 | 用途 |
 |---|---|
 | `RACCOON_DIR` | 安装根，默认 `$HOME/raccoon` |
-| `PORT` | 正式服务端口，默认 `9799`。脚本用它生成启动命令 |
+| `PORT` | 正式面板监听 `0.0.0.0`，默认端口 `9799` |
 | `REPO` | GitHub 发布仓库，默认 `J-Heibang/raccoon2api-releases` |
 | `INSTALL_VERSION` | 在线安装的 Release 标签，默认 `latest` |
 | `RACCOON_PKG` | 本地包路径。请保留原文件名以使用标签作为版本目录名 |
 | `RACCOON_PKG_SHA256` | 本地包的可选 SHA-256，取 `sha256.txt` 第一列。在线包在 GitHub 提供摘要时会自动校验 |
-| `SKIP_START=1` | 只安装，跳过启动验证和部署形态自检 |
+| `SKIP_START=1` | 只安装，跳过启动验证和部署形态自检，也跳过正式服务的启动或重启 |
 | `SMOKE_PORT` | 指定临时验证端口，默认自动选取，须与 `PORT` 不同 |
 
 > 全程其实只有三件事：**把包放进版本目录 → 建 `current` 软链 → 在守护里填一条命令**。
@@ -262,7 +262,7 @@ ln -sfn "releases/v$VER" current && \
 readlink -f current
 ```
 
-然后守护里点「重启」（systemd：`sudo systemctl restart raccoon2api`）。
+安装脚本管理的服务会在升级后自动重启。使用其他守护时，切换版本后在原守护里重启。
 
 **回滚（自动找比当前低一档的版本）**
 
