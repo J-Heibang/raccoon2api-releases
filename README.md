@@ -14,7 +14,7 @@
 | 架构 | x86_64（arm64 需单独构建） |
 | 内存 | ≥ 1 GB（推荐 2 GB） |
 | 磁盘 | ≥ 500 MB（含数据目录） |
-| 依赖 | 已自带（Python 运行时、OpenSSL、zlib 等），**无需 apt 安装任何东西** |
+| 依赖 | 发布包内置 Python 运行时和其他依赖，运行程序无需安装 Python。在线安装脚本使用 `curl` 以及 `python3` 或 `jq` |
 | 端口 | 默认 **9799** |
 | 权限 | **普通用户即可**，不需要 root、不需要 sudo |
 | 不支持 | Ubuntu 20.04（glibc 2.31）、Alpine（musl）、arm64、Windows / macOS |
@@ -25,14 +25,44 @@
 
 ---
 
-## 二、安装（新用户按这四步做）
+## 二、安装与启动
+
+### 一键安装（install.sh）
+
+下面三种方式任选一种。默认安装到 `$HOME/raccoon`，工作目录里会保留下载的 `install.sh`，方便下次升级。
+
+```bash
+# 在线安装最新正式 Release
+curl -fsSLo install.sh https://raw.githubusercontent.com/J-Heibang/raccoon2api-releases/main/install.sh && bash install.sh
+
+# 离线安装：把 install.sh 和安装包上传到同一目录，再在该目录执行
+RACCOON_PKG=./raccoon-ubuntu22.04-x86_64-v0.18.22.tar.gz bash install.sh
+
+# 在线安装指定版本：先把 install.sh 下载到当前目录
+RACCOON_DIR="$HOME/raccoon" PORT=9799 INSTALL_VERSION=v0.18.22 bash install.sh
+```
+
+脚本会解压安装包，用临时数据、临时缓存和本机端口验证 `/health` 与 `/login`，通过后再切换 `current` 并检查部署形态。安装和升级保留现有 `data/`，同版本重跑会复用内容一致的版本目录。
+
+装好后按脚本输出的命令前台启动，或跳到第 3 步配置守护。已有守护进程的升级在重启服务后生效。第 3、4 步以 `/www/wwwroot/raccoon` 为例，请换成脚本打印的安装根。
+
+| 变量 | 用途 |
+|---|---|
+| `RACCOON_DIR` | 安装根，默认 `$HOME/raccoon` |
+| `PORT` | 正式服务端口，默认 `9799`。脚本用它生成启动命令 |
+| `REPO` | GitHub 发布仓库，默认 `J-Heibang/raccoon2api-releases` |
+| `INSTALL_VERSION` | 在线安装的 Release 标签，默认 `latest` |
+| `RACCOON_PKG` | 本地包路径。请保留原文件名以使用标签作为版本目录名 |
+| `RACCOON_PKG_SHA256` | 本地包的可选 SHA-256，取 `sha256.txt` 第一列。在线包在 GitHub 提供摘要时会自动校验 |
+| `SKIP_START=1` | 只安装，跳过启动验证和部署形态自检 |
+| `SMOKE_PORT` | 指定临时验证端口，默认自动选取，须与 `PORT` 不同 |
 
 > 全程其实只有三件事：**把包放进版本目录 → 建 `current` 软链 → 在守护里填一条命令**。
 > 版本号、安装根、数据目录都**不用你算**：程序会从启动路径自己认。
 
 ### 第 1 步 · 上传安装包
 
-把 `raccoon-ubuntu22.04-x86_64-v0.18.5.tar.gz` 上传到服务器任意目录（例如 `/root/`）。
+把 `raccoon-ubuntu22.04-x86_64-v0.18.22.tar.gz` 上传到服务器任意目录（例如 `/root/`）。
 
 安装根（下面用 `/www/wwwroot/raccoon` 举例，换成你自己的）就是存放 `current/`、`releases/`、`data/` 的那一层。
 
@@ -40,7 +70,7 @@
 
 ```bash
 cd "/www/wwwroot/raccoon"                                      # ← 只改这一行：换成你的安装根
-PKG="/root/raccoon-ubuntu22.04-x86_64-v0.18.5.tar.gz"          # ← 安装包在你上传的位置
+PKG="/root/raccoon-ubuntu22.04-x86_64-v0.18.22.tar.gz"          # ← 安装包在你上传的位置
 
 VER="$(printf '%s' "$PKG" | sed -n 's/.*-v\([0-9][0-9.]*\)\.tar\.gz$/\1/p')"
 echo "准备安装 v$VER"
@@ -54,13 +84,13 @@ readlink -f current && ls -l "current/"
 期望输出：
 
 ```
-/www/wwwroot/raccoon/releases/v0.18.5
+/www/wwwroot/raccoon/releases/v0.18.22
 current/ 里两个文件：raccoon_server（148 字节）、raccoon_server.bin（约 8 MB）
 ```
 
 - `current` 是**唯一的软链**，守护命令永远指向它；升级只是把它指到新版本目录；
 - `data/` 与版本解耦，升级不动它；
-- 已有 `current` 指向旧版本也没关系，`ln -sfn` 会原子替换。
+- 已有 `current` 指向旧版本时，`ln -sfn` 会更新软链指向。
 
 ### 第 3 步 · 配守护（二选一，**不要两个都开**）
 
@@ -71,7 +101,7 @@ current/ 里两个文件：raccoon_server（148 字节）、raccoon_server.bin�
 | 字段 | 填 | 说明 |
 |---|---|---|
 | 名称 | `raccoon2api` | 任意，建议与 systemd 单元名一致 |
-| 运行目录 | `/www/wwwroot/raccoon` | **安装根**，不是 `releases/v0.18.5` 里面 |
+| 运行目录 | `/www/wwwroot/raccoon` | **安装根**，不是 `releases/v0.18.22` 里面 |
 | 启动用户 | 该目录属主（`www` 或 `root`） | 需要对安装根可写（切软链） |
 | 进程数量 | `1` | 多开没意义，还会抢端口 |
 | 启动优先级 | `999`（默认） | 不用改 |
@@ -83,7 +113,7 @@ current/ 里两个文件：raccoon_server（148 字节）、raccoon_server.bin�
 | 写法 | 后果 |
 |---|---|
 | `nohup … &` / `setsid …` | 主进程立刻转后台退出，守护判「已停止」反复拉起 |
-| `releases/v0.18.5/raccoon_server …` | 升级切了软链，跑的还是旧版本，面板提示 `no-symlink` 并拦住更新 |
+| `releases/v0.18.22/raccoon_server …` | 升级切了软链，跑的还是旧版本，面板提示 `no-symlink` 并拦住更新 |
 | `./raccoon_server`（目录里只有 `current/` 时） | 文件不存在，直接退出；写绝对路径或 `./current/raccoon_server` |
 | 同时留着 systemd 的 `raccoon2api` | 两个守护抢 9799，后起的报 `Errno 98` |
 
@@ -122,7 +152,7 @@ systemctl status raccoon2api --no-pager
 
 ```bash
 ps -eo pid,cmd | grep [r]accoon_server     # 会看到两条：启动器 + 子进程（onefile 正常，不是重复启动）
-curl -s http://127.0.0.1:9799/health       # {"ok":true,"version":"0.18.5",…}
+curl -s http://127.0.0.1:9799/health       # {"ok":true,"version":"0.18.22",…}
 ss -ltn | grep 9799                        # 0.0.0.0:9799
 
 ./current/raccoon_server --deploy-check    # 形态体检：0=标准布局，1=需要处理
@@ -131,11 +161,11 @@ ss -ltn | grep 9799                        # 0.0.0.0:9799
 `--deploy-check` 输出示例：
 
 ```
-raccoon2api 0.18.5 · 部署形态体检
+raccoon2api 0.18.22 · 部署形态体检
   形态       standard（自动更新可用）
   安装根     /www/wwwroot/raccoon
-  当前版本   /www/wwwroot/raccoon/releases/v0.18.5
-  运行程序   /www/wwwroot/raccoon/releases/v0.18.5/raccoon_server.bin
+  当前版本   /www/wwwroot/raccoon/releases/v0.18.22
+  运行程序   /www/wwwroot/raccoon/releases/v0.18.22/raccoon_server.bin
   数据目录   /www/wwwroot/raccoon/data
   守护方式   命令行（无守护）          ← 手动跑检查时没有守护父进程，属正常
   启动命令   /www/wwwroot/raccoon/current/raccoon_server --host 0.0.0.0 --port 9799
@@ -145,24 +175,6 @@ raccoon2api 0.18.5 · 部署形态体检
 然后打开 `http://<服务器IP>:9799/` → 跳 `/login` → 默认面板密码 **`admin`**（登录后立刻在「设置」里改掉）。
 
 > 浏览器访问不了先查两处：`ss -ltn | grep 9799` 是否是 `0.0.0.0:9799`；云安全组/防火墙是否放行 9799。
-
-### 懒人版：一条命令（install.sh）
-
-不想手动做第 2 步，直接让脚本做完（解压 → 切软链 → 建 data → 随机端口冒烟 → 形态自检）：
-
-```bash
-# 在线（从最新 Release 装）
-curl -fsSL https://raw.githubusercontent.com/J-Heibang/raccoon2api-releases/main/install.sh | bash
-
-# 离线（包已在本地）
-RACCOON_PKG=/root/raccoon-ubuntu22.04-x86_64-v0.18.5.tar.gz bash install.sh
-
-# 自定义安装根 / 端口 / 版本
-RACCOON_DIR="$HOME/raccoon" PORT=9799 INSTALL_VERSION=v0.18.5 bash install.sh
-```
-
-脚本支持的变量：`RACCOON_DIR`、`PORT`、`INSTALL_VERSION`、`RACCOON_PKG`、`RACCOON_PKG_SHA256`（本地包校验）、`SKIP_START=1`、`SMOKE_PORT`。
-装完第 3 步仍然要你自己配守护（脚本会打印可直接粘贴的命令）。
 
 ---
 
@@ -197,7 +209,7 @@ cd /www/wwwroot/raccoon
 ./current/raccoon_server --host 127.0.0.1      # 只允许本机（配 Nginx 反代时用）
 ./current/raccoon_server --data /www/data/rc   # 数据放别处
 ./current/raccoon_server --quiet               # 安静模式
-./current/raccoon_server --version             # → raccoon2api 0.18.5
+./current/raccoon_server --version             # → raccoon2api 0.18.22
 ./current/raccoon_server --deploy-check        # 形态体检
 ```
 
@@ -205,15 +217,15 @@ cd /www/wwwroot/raccoon
 
 ```
 /www/wwwroot/raccoon/
-├─ current -> releases/v0.18.5/      # 唯一软链，守护命令永远指它
+├─ current -> releases/v0.18.22/      # 唯一软链，守护命令永远指它
 ├─ releases/
 │   ├─ v0.18.4/                      # 旧版本，留着回滚
-│   └─ v0.18.5/
+│   └─ v0.18.22/
 └─ data/                             # 账号、Key、日志、会话、设置（升级不参与）
     └─ update/                       # 面板更新的下载缓存与状态（运行时生成）
 ```
 
-包内结构（`releases/v0.18.5/`）：
+包内结构（`releases/v0.18.22/`）：
 
 ```
 raccoon_server        148 字节   启动入口（包装脚本）
@@ -232,7 +244,7 @@ raccoon_server.bin    约 8 MB    真正的程序（前端 user/ 已内嵌）
 
 ```bash
 bash install.sh                        # 装最新版
-INSTALL_VERSION=v0.18.5 bash install.sh
+INSTALL_VERSION=v0.18.22 bash install.sh
 ```
 
 **方式三：手动替换（包名、版本号都自动识别）**
