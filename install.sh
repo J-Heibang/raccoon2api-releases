@@ -8,12 +8,12 @@
 #
 # 环境变量：
 #   RACCOON_DIR         安装根目录，默认 $HOME/raccoon
-#   PORT                正式服务端口，默认 9799，供启动提示使用
+#   PORT                正式面板监听端口，默认 9799
 #   REPO                GitHub 仓库，默认 J-Heibang/raccoon2api-releases
 #   INSTALL_VERSION     GitHub Release tag，默认 latest
 #   RACCOON_PKG         本地安装包路径，设置后跳过在线下载
 #   RACCOON_PKG_SHA256  本地安装包的 SHA-256，可选
-#   SKIP_START          设为 1 时只安装，跳过启动和形态检查
+#   SKIP_START          设为 1 时只安装，不启动或重启正式服务
 #   SMOKE_PORT          指定启动验证端口，默认自动选择
 
 set -euo pipefail
@@ -121,6 +121,158 @@ download_release() {
   return 1
 }
 
+panel_ready() {
+  local port="$1" health
+  health="$(curl --noproxy '*' -fsS -m 2 "http://127.0.0.1:$port/health" 2>/dev/null)" \
+    && [[ "$health" =~ \"ok\"[[:space:]]*:[[:space:]]*true[[:space:]]*[,}] ]] \
+    && [[ "$(curl --noproxy '*' -fsS -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/login" 2>/dev/null)" = 200 ]]
+}
+
+prepare_service() {
+  local hash user_config system_unit user_unit service_user=
+  local root_path exec_path target
+  local admin=()
+  need systemctl
+  need sha256sum
+
+  hash="$(printf '%s' "$RACCOON_DIR" | sha256sum)"
+  SERVICE="raccoon2api-${hash:0:12}.service"
+  user_config="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  system_unit="/etc/systemd/system/$SERVICE"
+  user_unit="$user_config/$SERVICE"
+  if (( EUID != 0 )) && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    admin=(sudo -n)
+  fi
+
+  if [[ -e "$system_unit" || -L "$system_unit" ]] \
+    || { [[ ! -e "$user_unit" && ! -L "$user_unit" ]] && (( EUID == 0 || ${#admin[@]} > 0 )); }; then
+    if (( EUID != 0 && ${#admin[@]} == 0 )); then
+      die "升级现有系统服务需要 sudo 权限。只更新文件可用 SKIP_START=1"
+    fi
+    systemctl show -p Version --value >/dev/null 2>&1 \
+      || die "当前系统的 systemd 不可用。只安装文件可用 SKIP_START=1"
+    SERVICE_FILE="$system_unit"
+    SERVICE_CTL=("${admin[@]}" systemctl)
+    SERVICE_ADMIN=("${admin[@]}")
+    JOURNAL=("${admin[@]}" journalctl -u)
+    SERVICE_MODE=system
+    service_user="User=$(id -un)"
+    target=multi-user.target
+  else
+    systemctl --user show-environment >/dev/null 2>&1 \
+      || die "无法连接用户 systemd。请以有 sudo 权限的账户运行，或用 SKIP_START=1 只安装"
+    need loginctl
+    SERVICE_FILE="$user_unit"
+    SERVICE_CTL=(systemctl --user)
+    SERVICE_ADMIN=()
+    JOURNAL=(journalctl --user-unit)
+    SERVICE_MODE=user
+    target=default.target
+  fi
+
+  if [[ -e "$SERVICE_FILE" || -L "$SERVICE_FILE" ]]; then
+    [[ -f "$SERVICE_FILE" && ! -L "$SERVICE_FILE" ]] \
+      && grep -qxF '# Managed by Raccoon 2API install.sh' "$SERVICE_FILE" \
+      || die "发现已有服务文件 $SERVICE_FILE，请用原有方式管理"
+    cp -- "$SERVICE_FILE" "$TMP/previous.service"
+    if "${SERVICE_CTL[@]}" is-active --quiet "$SERVICE"; then
+      SERVICE_WAS_ACTIVE=1
+    fi
+  fi
+  check_service_port
+
+  [[ "$RACCOON_DIR" != *$'\n'* && "$RACCOON_DIR" != *$'\r'* && "$RACCOON_DIR" != *$'\t'* ]] \
+    || die "自动启动要求安装路径不含换行、回车或制表符"
+  root_path="${RACCOON_DIR//%/%%}"
+  exec_path="${root_path//\\/\\\\}"
+  exec_path="${exec_path//\"/\\\"}"
+  cat >"$TMP/panel.service" <<EOF
+# Managed by Raccoon 2API install.sh
+# Port=$PORT
+[Unit]
+Description=Raccoon 2API panel
+After=network.target
+
+[Service]
+Type=simple
+$service_user
+WorkingDirectory=$root_path
+Environment="XDG_CACHE_HOME=$exec_path/.cache"
+ExecStart=:"$exec_path/current/raccoon_server" --host 0.0.0.0 --port $PORT
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+UMask=0077
+
+[Install]
+WantedBy=$target
+EOF
+}
+
+check_service_port() {
+  if port_busy "$PORT"; then
+    if [[ "$SERVICE_WAS_ACTIVE" != 1 ]] || ! grep -qxF "# Port=$PORT" "$TMP/previous.service"; then
+      die "端口 $PORT 已被占用。可改用 PORT 指定空闲端口，或用 SKIP_START=1 继续使用已有守护"
+    fi
+  fi
+}
+
+start_panel() {
+  local attempt
+  if [[ "$SERVICE_MODE" = user ]]; then
+    mkdir -p -- "$(dirname -- "$SERVICE_FILE")" || return 1
+  fi
+  "${SERVICE_ADMIN[@]}" install -m 644 -- "$TMP/panel.service" "$SERVICE_FILE" || return 1
+  SERVICE_CHANGED=1
+  "${SERVICE_CTL[@]}" daemon-reload \
+    && "${SERVICE_CTL[@]}" restart "$SERVICE" || return 1
+  for ((attempt = 0; attempt < 30; attempt++)); do
+    if "${SERVICE_CTL[@]}" is-active --quiet "$SERVICE" && panel_ready "$PORT"; then
+      "${SERVICE_CTL[@]}" enable "$SERVICE" || return 1
+      if [[ "$SERVICE_MODE" = user ]] \
+        && [[ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]]; then
+        loginctl --no-ask-password enable-linger "$(id -un)" || return 1
+      fi
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+rollback_install() {
+  local link
+  if [[ "$SERVICE_CHANGED" = 1 ]]; then
+    "${SERVICE_CTL[@]}" stop "$SERVICE" 2>/dev/null || true
+  fi
+  link="$(readlink -- "$CURRENT" || true)"
+  if [[ "$link" = "$NEXT_LINK" ]]; then
+    if [[ -n "$PREVIOUS_LINK" ]]; then
+      ln -s -- "$PREVIOUS_LINK" "$LINK_STAGE/previous" \
+        && mv -Tf -- "$LINK_STAGE/previous" "$CURRENT" || return 1
+    else
+      rm -- "$CURRENT" || return 1
+    fi
+  elif [[ "$link" != "$PREVIOUS_LINK" || ( -e "$CURRENT" && ! -L "$CURRENT" ) ]]; then
+    warn "current 已有其他改动，请检查当前指向"
+    return 1
+  fi
+  if [[ "$SERVICE_CHANGED" != 1 ]]; then
+    return 0
+  fi
+  if [[ -f "$TMP/previous.service" ]]; then
+    "${SERVICE_ADMIN[@]}" install -m 644 -- "$TMP/previous.service" "$SERVICE_FILE" || return 1
+  else
+    "${SERVICE_CTL[@]}" disable "$SERVICE" 2>/dev/null || true
+    "${SERVICE_ADMIN[@]}" rm -f -- "$SERVICE_FILE" || return 1
+  fi
+  "${SERVICE_CTL[@]}" daemon-reload || return 1
+  if [[ "$SERVICE_WAS_ACTIVE" = 1 ]]; then
+    "${SERVICE_CTL[@]}" reset-failed "$SERVICE" 2>/dev/null || true
+    "${SERVICE_CTL[@]}" start "$SERVICE" || return 1
+  fi
+}
+
 stop_smoke() {
   if [[ -n "$SMOKE_PID" ]]; then
     kill -TERM -- "-$SMOKE_PID" 2>/dev/null || true
@@ -131,6 +283,10 @@ stop_smoke() {
 
 cleanup() {
   stop_smoke
+  if [[ "$ROLLBACK" = 1 ]]; then
+    warn "正在恢复安装前的软链和服务配置"
+    rollback_install || warn "自动恢复失败，请检查 $CURRENT 和 $SERVICE"
+  fi
   [[ -z "$LINK_STAGE" ]] || rm -rf -- "$LINK_STAGE"
   [[ -z "$STAGE" ]] || rm -rf -- "$STAGE"
   rm -rf -- "$TMP"
@@ -150,6 +306,13 @@ fi
 
 need tar
 need flock
+GLIBC="$(getconf GNU_LIBC_VERSION 2>/dev/null)" || die "需要 glibc 2.35 或更新版本"
+if [[ "$GLIBC" =~ ^glibc[[:space:]]+([0-9]+)\.([0-9]+)$ ]]; then
+  (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 35) )) \
+    || die "当前为 $GLIBC，安装包需要 glibc 2.35 或更新版本"
+else
+  die "无法确认 glibc 版本：$GLIBC"
+fi
 valid_port "$PORT" || die "PORT 必须是 1 到 65535 之间的十进制端口号"
 [[ "$SKIP_START" = 0 || "$SKIP_START" = 1 ]] || die "SKIP_START 只接受 0 或 1"
 if [[ "$SKIP_START" = 0 ]]; then
@@ -179,9 +342,16 @@ TMP="$(cd -- "$TMP" && pwd -P)"
 STAGE=
 LINK_STAGE=
 SMOKE_PID=
+ROLLBACK=0
+SERVICE_CHANGED=0
+SERVICE_WAS_ACTIVE=0
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+if [[ "$SKIP_START" = 0 ]]; then
+  prepare_service
+fi
 
 # 准备本地包或从 GitHub 下载指定平台的附件。
 EXPECT_SHA=
@@ -278,7 +448,7 @@ if [[ -e "$VERSION_DIR" || -L "$VERSION_DIR" ]]; then
 fi
 
 if [[ "$SKIP_START" = 1 ]]; then
-  warn "SKIP_START=1，跳过启动验证和部署形态自检"
+  warn "SKIP_START=1，跳过启动验证、部署形态自检和正式启动"
 else
   if [[ -n "${SMOKE_PORT:-}" ]]; then
     SMOKE="$SMOKE_PORT"
@@ -305,10 +475,7 @@ else
   for ((attempt = 0; attempt < 30; attempt++)); do
     sleep 1
     kill -0 "$SMOKE_PID" 2>/dev/null || break
-    if HEALTH="$(curl --noproxy '*' -fsS -m 2 "http://127.0.0.1:$SMOKE/health" 2>/dev/null)" \
-      && [[ "$HEALTH" =~ \"ok\"[[:space:]]*:[[:space:]]*true[[:space:]]*[,}] ]] \
-      && [[ "$(curl --noproxy '*' -fsS -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$SMOKE/login" 2>/dev/null)" = 200 ]] \
-      && kill -0 "$SMOKE_PID" 2>/dev/null; then
+    if panel_ready "$SMOKE" && kill -0 "$SMOKE_PID" 2>/dev/null; then
       HEALTHY=1
       break
     fi
@@ -326,9 +493,15 @@ if [[ "$(realpath -- "$DATA")/" = "$(realpath -- "$RELEASES")/"* ]]; then
   die "data/ 位于 releases/ 内，请先将数据迁到版本目录之外"
 fi
 LINK_STAGE="$(mktemp -d "$RACCOON_DIR/.install-link.XXXXXX")"
-ln -s -- "releases/$VERSION" "$LINK_STAGE/current"
+NEXT_LINK="releases/$VERSION"
+PREVIOUS_LINK="$(readlink -- "$CURRENT" || true)"
+ln -s -- "$NEXT_LINK" "$LINK_STAGE/current"
 if [[ "$CANDIDATE" != "$VERSION_DIR" ]]; then
   mv -T -- "$CANDIDATE" "$VERSION_DIR"
+fi
+if [[ "$SKIP_START" = 0 ]]; then
+  check_service_port
+  ROLLBACK=1
 fi
 mv -Tf -- "$LINK_STAGE/current" "$CURRENT"
 ok "current -> releases/$VERSION"
@@ -341,19 +514,23 @@ if [[ "$SKIP_START" = 0 ]]; then
     warn "部署形态自检未通过，旧版也可能不支持 --deploy-check："
     sed 's/^/    /' "$TMP/deploy-check.log" >&2
   fi
+  say "启动正式面板（0.0.0.0:$PORT）"
+  if ! start_panel; then
+    printf -v LOG_COMMAND '%q ' "${JOURNAL[@]}" "$SERVICE" -n 30
+    warn "查看启动日志：$LOG_COMMAND"
+    die "正式面板启动或服务配置失败"
+  fi
+  ROLLBACK=0
+  ok "正式面板已启动，访问 http://<服务器IP>:$PORT/"
+  printf -v LOG_COMMAND '%q ' "${JOURNAL[@]}" "$SERVICE" -n 30
+  say "服务：$SERVICE"
+  say "查看日志：$LOG_COMMAND"
+  say "首次登录默认密码：admin（登录后请修改）"
 fi
 
-if port_busy "$PORT"; then
-  warn "正式服务端口 $PORT 已被占用。若是现有服务，请通过守护重启完成升级"
+if [[ "$SKIP_START" = 1 ]]; then
+  printf '  手动启动：%q --host 0.0.0.0 --port %s\n' "$CURRENT/raccoon_server" "$PORT"
 fi
-
-CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}"
-if [[ -e "$CACHE_DIR" && ( ! -d "$CACHE_DIR" || ! -w "$CACHE_DIR" ) ]]; then
-  warn "运行缓存目录不可写：$CACHE_DIR。启动时请设置一个可写的 XDG_CACHE_HOME"
-fi
-
-printf -v START_COMMAND '%q --host 0.0.0.0 --port %s' "$CURRENT/raccoon_server" "$PORT"
-printf -v START_DIR '%q' "$RACCOON_DIR"
 cat <<EOF
 
 --------------------------------------------
@@ -362,15 +539,5 @@ cat <<EOF
   版本：$VERSION
   安装根：$RACCOON_DIR
   数据目录：$DATA
-  启动后访问：http://<服务器IP>:$PORT/
-  首次登录默认密码： admin（登录后请修改）
-
-启动命令（守护进程的工作目录设为安装根）：
-  $START_COMMAND
-
-终端前台启动：
-  cd $START_DIR && $START_COMMAND
-
-升级后请重启现有守护进程，新进程会从 current 加载已安装版本。
 
 EOF
