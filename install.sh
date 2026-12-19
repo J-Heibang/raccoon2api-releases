@@ -8,7 +8,7 @@
 #
 # 环境变量：
 #   RACCOON_DIR         安装根目录，默认 $HOME/raccoon
-#   PORT                正式面板监听端口，默认 9799
+#   PORT                首次默认 9799，升级默认沿用已托管的端口
 #   REPO                GitHub 仓库，默认 J-Heibang/raccoon2api-releases
 #   INSTALL_VERSION     GitHub Release tag，默认 latest
 #   RACCOON_PKG         本地安装包路径，设置后跳过在线下载
@@ -19,7 +19,8 @@
 set -euo pipefail
 
 RACCOON_DIR="${RACCOON_DIR:-$HOME/raccoon}"
-PORT="${PORT:-9799}"
+REQUESTED_PORT="${PORT:-}"
+PORT="${REQUESTED_PORT:-9799}"
 REPO="${REPO:-J-Heibang/raccoon2api-releases}"
 INSTALL_VERSION="${INSTALL_VERSION:-latest}"
 SKIP_START="${SKIP_START:-0}"
@@ -82,6 +83,8 @@ print(tag)
 print(asset.get("name") or "")
 print(asset.get("browser_download_url") or "")
 print(asset.get("digest") or "")
+print(asset.get("url") or "")
+print(asset.get("size") or 0)
 PY
   else
     jq -r '
@@ -90,31 +93,65 @@ PY
       | (.assets | INDEX(.name)) as $assets
       | ([ ".tar.gz", ".tgz", ".tar.zst", ".tzst" ]
           | map($assets[$prefix + .]) | map(select(. != null)) | first // {}) as $asset
-      | $tag, ($asset.name // ""), ($asset.browser_download_url // ""), ($asset.digest // "")
+      | $tag, ($asset.name // ""), ($asset.browser_download_url // ""), ($asset.digest // ""),
+        ($asset.url // ""), ($asset.size // 0)
     ' "$json"
   fi
 }
 
+# 仅复用与本次 GitHub 摘要完全相同的包，安装前仍会再次校验临时副本。
+reuse_release() {
+  local dir="$PWD" path sha
+  if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+    dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || return 1
+  fi
+  for path in "$dir/$PKG_NAME" "$dir/$VERSION/$PKG_NAME" "$PWD/$PKG_NAME"; do
+    [[ -f "$path" && -r "$path" ]] || continue
+    sha="$(sha256sum < "$path")" || continue
+    if [[ "${sha%% *}" == "${EXPECT_SHA,,}" ]]; then
+      cp -- "$path" "$PKG" || return 1
+      ok "复用与 GitHub 摘要一致的本地安装包：$path"
+      return 0
+    fi
+  done
+  return 1
+}
+
 download_release() {
-  local url="$1" destination="$2" attempt
+  local direct="$1" api="$2" destination="$3" size="$4" attempt url received
   local progress=(--silent --show-error)
-  local protocol=()
+  if [[ -s "$destination" ]]; then
+    say "继续下载上次中断的安装包（已下载 $(stat -c %s -- "$destination") 字节）"
+  fi
+  local options=()
   if [[ -t 2 ]]; then
     progress=(--progress-bar --show-error)
   fi
   for attempt in 1 2 3; do
-    if (( attempt == 2 )); then
-      protocol=(--http1.1)
-    else
-      protocol=()
+    url="$direct"
+    options=()
+    # 只切换 GitHub 官方入口。第二次尝试直链并兼容 HTTP/1.1。
+    if [[ "$attempt" != 2 && "$api" == https://api.github.com/* ]]; then
+      url="$api"
+      options=(-H 'Accept: application/octet-stream')
+    elif [[ "$attempt" == 2 ]]; then
+      options=(--http1.1)
     fi
-    if curl --fail --location "${protocol[@]}" "${progress[@]}" --connect-timeout 10 \
-        --speed-limit 1024 --speed-time 45 --max-time 1800 --continue-at - \
-        "$url" -o "$destination"; then
-      return 0
+    if curl --fail --location --proto '=https' "${options[@]}" "${progress[@]}" \
+        --connect-timeout 10 --speed-limit 512 --speed-time 35 --max-time 1800 \
+        --continue-at - --output "$destination" "$url"; then
+      received="$(stat -c %s -- "$destination")"
+      if (( received > 0 && (size == 0 || received == size) )); then
+        return 0
+      fi
+      warn "下载大小异常（收到 $received 字节，预期 $size 字节）"
+      rm -f -- "$destination"
+    elif [[ $? == 33 ]]; then
+      # 当前端点不支持续传，不能让余下的尝试反复发送同一条 Range。
+      rm -f -- "$destination"
     fi
     if (( attempt < 3 )); then
-      warn "下载中断，将尝试继续下载（第 $((attempt + 1))/3 次）"
+      warn "下载中断，将切换 GitHub 下载方式重试（第 $((attempt + 1))/3 次）"
       sleep 2
     fi
   done
@@ -122,10 +159,19 @@ download_release() {
 }
 
 panel_ready() {
-  local port="$1" health
-  health="$(curl --noproxy '*' -fsS -m 2 "http://127.0.0.1:$port/health" 2>/dev/null)" \
-    && [[ "$health" =~ \"ok\"[[:space:]]*:[[:space:]]*true[[:space:]]*[,}] ]] \
-    && [[ "$(curl --noproxy '*' -fsS -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/login" 2>/dev/null)" = 200 ]]
+  local port="$1" health actual
+  local version_re='"version"[[:space:]]*:[[:space:]]*"([^"]+)"'
+  health="$(curl --noproxy '*' -fsS -m 2 "http://127.0.0.1:$port/health" 2>/dev/null)" || return 1
+  [[ "$health" =~ \"ok\"[[:space:]]*:[[:space:]]*true[[:space:]]*[,}] ]] || return 1
+  if [[ "$VERSION" == v* ]]; then
+    [[ "$health" =~ $version_re ]] || return 1
+    actual="${BASH_REMATCH[1]}"
+    if [[ "v${actual#v}" != "$VERSION" ]]; then
+      warn "运行版本与安装包不符：期望 $VERSION，实际 $actual"
+      return 2
+    fi
+  fi
+  [[ "$(curl --noproxy '*' -fsS -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/login" 2>/dev/null)" = 200 ]]
 }
 
 prepare_service() {
@@ -175,9 +221,17 @@ prepare_service() {
       && grep -qxF '# Managed by Raccoon 2API install.sh' "$SERVICE_FILE" \
       || die "发现已有服务文件 $SERVICE_FILE，请用原有方式管理"
     cp -- "$SERVICE_FILE" "$TMP/previous.service"
+    if [[ -z "$REQUESTED_PORT" ]]; then
+      PORT="$(sed -n 's/^# Port=//p' "$TMP/previous.service")"
+      valid_port "$PORT" || die "无法识别原服务端口，请用 PORT 指定端口"
+      say "沿用原服务端口：$PORT"
+    fi
     if "${SERVICE_CTL[@]}" is-active --quiet "$SERVICE"; then
       SERVICE_WAS_ACTIVE=1
     fi
+  fi
+  if [[ "$PORT" == "${SMOKE_PORT:-}" ]]; then
+    die "SMOKE_PORT 必须与正式服务端口 PORT 不同"
   fi
   check_service_port
 
@@ -234,6 +288,8 @@ start_panel() {
         loginctl --no-ask-password enable-linger "$(id -un)" || return 1
       fi
       return 0
+    elif [[ $? == 2 ]]; then
+      return 1
     fi
     sleep 1
   done
@@ -283,6 +339,12 @@ stop_smoke() {
 
 cleanup() {
   stop_smoke
+  if [[ -n "$PARTIAL" && -s "$PKG" && ! -L "$PKG" ]] \
+    && (( $(stat -c %s -- "$PKG") < ASSET_SIZE )); then
+    if mv -Tf -- "$PKG" "$PARTIAL"; then
+      warn "已保留未完成的下载，重新执行安装命令可续传"
+    fi
+  fi
   if [[ "$ROLLBACK" = 1 ]]; then
     warn "正在恢复安装前的软链和服务配置"
     rollback_install || warn "自动恢复失败，请检查 $CURRENT 和 $SERVICE"
@@ -320,7 +382,6 @@ if [[ "$SKIP_START" = 0 ]]; then
   need setsid
   if [[ -n "${SMOKE_PORT:-}" ]]; then
     valid_port "$SMOKE_PORT" || die "SMOKE_PORT 必须是 1 到 65535 之间的十进制端口号"
-    [[ "$SMOKE_PORT" != "$PORT" ]] || die "SMOKE_PORT 必须与正式服务端口 PORT 不同"
   fi
 fi
 
@@ -342,6 +403,7 @@ TMP="$(cd -- "$TMP" && pwd -P)"
 STAGE=
 LINK_STAGE=
 SMOKE_PID=
+PARTIAL=
 ROLLBACK=0
 SERVICE_CHANGED=0
 SERVICE_WAS_ACTIVE=0
@@ -379,7 +441,7 @@ else
   fi
   say "查询发布信息：$REPO（$INSTALL_VERSION）"
   JSON="$TMP/release.json"
-  curl -fsSL --connect-timeout 10 --max-time 30 -H 'Accept: application/vnd.github+json' \
+  curl -fsSL --retry 2 --retry-delay 2 --connect-timeout 10 --max-time 30 -H 'Accept: application/vnd.github+json' \
        "$RELEASE_URL" -o "$JSON" || die "无法获取 Release 信息，请检查网络、仓库及版本标签"
   RELEASE="$(parse_release "$JSON")" || die "无法解析 Release 信息"
   mapfile -t METADATA <<< "$RELEASE"
@@ -387,17 +449,36 @@ else
   PKG_NAME="${METADATA[1]:-}"
   ASSET_URL="${METADATA[2]:-}"
   DIGEST="${METADATA[3]:-}"
+  ASSET_API="${METADATA[4]:-}"
+  ASSET_SIZE="${METADATA[5]:-0}"
+  [[ "$ASSET_SIZE" =~ ^(0|[1-9][0-9]*)$ ]] || die "Release 安装包大小无效"
+  [[ "$INSTALL_VERSION" = latest || "$VERSION" = "$INSTALL_VERSION" ]] || die "返回的 Release 标签与指定版本不符"
   [[ "$VERSION" =~ ^$VERSION_PATTERN$ ]] || die "Release 版本标签格式无效"
   [[ -n "$PKG_NAME" && "$ASSET_URL" = https://* ]] \
     || die "Release $VERSION 缺少 Ubuntu 22.04 x86_64 安装包"
   if [[ -n "$DIGEST" ]]; then
     [[ "$DIGEST" = sha256:* ]] || die "Release 安装包的校验格式无效"
     EXPECT_SHA="${DIGEST#sha256:}"
-    [[ -n "$EXPECT_SHA" ]] || die "Release 安装包的 SHA-256 为空"
+    [[ "$EXPECT_SHA" =~ ^[0-9A-Fa-f]{64}$ ]] || die "Release 安装包的 SHA-256 无效"
+    need sha256sum
   fi
   PKG="$TMP/$PKG_NAME"
-  say "下载：$PKG_NAME"
-  download_release "$ASSET_URL" "$PKG" || die "下载失败，可改用 RACCOON_PKG 安装本地包"
+  if [[ -n "$EXPECT_SHA" && "$ASSET_SIZE" != 0 ]]; then
+    PARTIAL="$RACCOON_DIR/.install-${EXPECT_SHA,,}.part"
+    for stale in "$RACCOON_DIR"/.install-*.part; do
+      [[ "${stale##*/}" =~ ^\.install-[a-f0-9]{64}\.part$ && -f "$stale" && ! -L "$stale" ]] || continue
+      if [[ "$stale" = "$PARTIAL" ]]; then
+        mv -T -- "$stale" "$PKG"
+      else
+        rm -- "$stale"
+      fi
+    done
+  fi
+  if [[ -z "$EXPECT_SHA" ]] || ! reuse_release; then
+    say "下载：$PKG_NAME"
+    download_release "$ASSET_URL" "$ASSET_API" "$PKG" "$ASSET_SIZE" || die "下载失败，可改用 RACCOON_PKG 安装本地包"
+  fi
+  PARTIAL=
 fi
 
 if [[ -n "$EXPECT_SHA" || -z "$VERSION" ]]; then
@@ -477,6 +558,8 @@ else
     kill -0 "$SMOKE_PID" 2>/dev/null || break
     if panel_ready "$SMOKE" && kill -0 "$SMOKE_PID" 2>/dev/null; then
       HEALTHY=1
+      break
+    elif [[ $? == 2 ]]; then
       break
     fi
   done
